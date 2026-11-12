@@ -7,6 +7,7 @@
 
   // ============== 指令表 (全部由 PC 端 bridge 透過 SerialUSB1 以 "C,<seq>,<cmd>" 發送) ================
   // 小車   -> e: 啟動輪子平衡  d: 關閉輪子  l: 關節自鎖  u: 解鎖關節(可手動搬動腿部)
+  //           p: 姿態模式開/關 (需先 l)；開啟後關節跟隨 PC 的 J 封包 (上層姿態 MPC 的高度 / roll)
   // IMU    -> z: 偏航歸零  x: 靜態校正(陀螺儀零偏 + pitch/roll 零點，約1秒，車體需靜止)
   //           c: 模組加速度校正  6: 切換至6軸模式  9: 切換至9軸模式
   // Teensy 上電後「不會自己做任何動作」(不自鎖、不啟動輪子)，一律等 PC 指令。
@@ -24,6 +25,14 @@ const long JOINT_LOCK_SPEED   = 20;     // 自鎖時的移動速度上限(deg/s)
 const double TARGET_ANGLE     = 0.0;    // 目標角度(deg)
 const double FALL_LIMIT_DEG   = 30.0;   // 傾倒保護角
 const double WHEEL_MAX_CURRENT_A = 7.5; // 輪胎馬達電流上限(A)
+
+// ================= 姿態模式 (PC 上層姿態 MPC -> J 封包) =================
+const double JOINT_LOCK_DEG[4]    = { -50.24, 76.22, 50.24, -76.22 };  // 左髖、左膝、右髖、右膝 (= lockJoints() 的角度)
+const double JOINT_MAX_DEV_DEG    = 50.0;   // 姿態目標相對自鎖角最多偏離多少 (安全夾限)
+const long   JOINT_POSTURE_SPEED  = 180;    // 姿態模式下關節最大速度 (deg/s)；平順性由 PC 端 MPC 負責，這裡只是保險
+const double JOINT_RESEND_EPS_DEG = 0.05;   // 目標變化小於此值不重送
+const int    JOINT_SEND_PER_TICK  = 2;      // 每個控制週期最多送幾顆關節 (每顆會等 ~0.4 ms 回覆)
+const double ROLL_SIGN_OUT        = +1.0;   // 送給 PC 的 roll：左側抬高為正 (PC 端還有 ROLL_SIGN 可再翻)
 
 
 // ================= IMU raw data -> 姿態融合 (imu_fusion.h) =================
@@ -58,6 +67,7 @@ static void onImuFrame(uint8_t type, const IMUData& d);
 void reportImuCalibration();
 void autoGyroBiasCalOnce();
 void updateWheelAccel(double avgSpeed_dps);
+void serviceJointTargets();
 
 // ================= 馬達物件實例化 =================
 LKMotor wheelLeft (4, 8,  5, WHEEL_MAX_CURRENT_A);   // 左輪馬達
@@ -82,6 +92,10 @@ double filteredPitch = 0.0;
 double filteredPitchRate = 0.0;
 bool wheelsEnabled = false;
 bool jointsLocked  = false;
+bool postureEnabled = false;
+double jointTarget[4] = { -50.24, 76.22, 50.24, -76.22 };
+double jointSent[4]   = { -50.24, 76.22, 50.24, -76.22 };
+int    jointRR = 0;                                     // round-robin 指標
 double Avgspeed = 0.0;
 double motorOutputL = 0.0, motorOutputR = 0.0;    // PC 要求的 u_l / u_r (Nm)
 double torqueOutputL = 0.0, torqueOutputR = 0.0;  // 含摩擦前饋後實際送出的左/右扭矩 (Nm)
@@ -235,6 +249,8 @@ void updateBalanceControl() {
 
   lastControlTime = now;
 
+  serviceJointTargets();     // 姿態模式：把 PC 的關節目標分批送給關節馬達
+
   // 讀取輪速
   double leftFiltered  = speedFilterLeft.update(wheelLeft.motor_dspeed);
   double rightFiltered = speedFilterRight.update(wheelRight.motor_dspeed);
@@ -290,8 +306,9 @@ void runMpcControlStep(double leftSpeed_dps, double rightSpeed_dps) {
   lastCntL = wheelLeft.status_rx_count;
   lastCntR = wheelRight.status_rx_count;
 
+  double roll2[2] = { ROLL_SIGN_OUT * imuFusion.roll, ROLL_SIGN_OUT * imuFusion.rollRate };
   mpcLink.sendState(filteredPitch, filteredPitchRate, vL_fwd, vR_fwd,
-                    filteredYaw, yawRate, millis(), &tm);
+                    filteredYaw, yawRate, millis(), &tm, roll2);
 
   if (!mpcLink.isFresh(MPC_TIMEOUT_MS)) {
     disableWheels();
@@ -409,6 +426,16 @@ bool executeCommand(char cmd) {
       unlockJoints();
       return true;
 
+    case 'p':
+      if (!jointsLocked) {
+        Serial.println(">>> 關節尚未自鎖，先執行 l 再開姿態模式");
+        return false;
+      }
+      postureEnabled = !postureEnabled;
+      Serial.println(postureEnabled ? ">>> 姿態模式開啟：關節跟隨 PC 的 J 指令"
+                                    : ">>> 姿態模式關閉：關節停在目前目標 (要回預設姿態請關輪子後按 l)");
+      return true;
+
     case 'z':
       Serial.println(">>> 偏航角歸零 (軟體)");
       yawZeroDeg = imuYawDeg;
@@ -476,6 +503,8 @@ void lockJoints() {
   jointMotors[2]->Write_Angle_MultiRound(50.24,    JOINT_LOCK_SPEED); //50.24      右髖
   jointMotors[3]->Write_Angle_MultiRound(-76.22, JOINT_LOCK_SPEED);    //-76.22   右膝
   jointsLocked = true;
+  postureEnabled = false;
+  for (int i = 0; i < JOINT_COUNT; i++) { jointTarget[i] = JOINT_LOCK_DEG[i]; jointSent[i] = JOINT_LOCK_DEG[i]; }
   Serial.println(">>> 關節自鎖完成 (已移動至預設姿態)");
 }
 
@@ -484,6 +513,7 @@ void unlockJoints() {
     jointMotors[i]->Write_Motor_Disable();
   }
   jointsLocked = false;
+  postureEnabled = false;
 
   if (wheelsEnabled) {
     disableWheels();
@@ -525,4 +555,31 @@ void disableWheels() {
   Serial.println(">>> 輪子已關閉");
 }
 
+// ================================================================
+// 姿態模式：PC 送來的關節目標 (J 封包) -> 關節位置伺服
+//   - 只在「已自鎖 + 姿態模式開啟」時接受
+//   - 每個目標夾在自鎖角 ±JOINT_MAX_DEV_DEG 之內
+//   - 每個控制週期最多送 JOINT_SEND_PER_TICK 顆 (round-robin)，只送有變化的，避免卡住 RS485
+// ================================================================
+void serviceJointTargets() {
+  double q[4];
+  if (mpcLink.takeJointTarget(q)) {
+    if (jointsLocked && postureEnabled) {
+      for (int i = 0; i < JOINT_COUNT; i++) {
+        jointTarget[i] = constrain(q[i], JOINT_LOCK_DEG[i] - JOINT_MAX_DEV_DEG,
+                                          JOINT_LOCK_DEG[i] + JOINT_MAX_DEV_DEG);
+      }
+    }
+  }
+  if (!jointsLocked || !postureEnabled) return;
 
+  int sent = 0;
+  for (int n = 0; n < JOINT_COUNT && sent < JOINT_SEND_PER_TICK; n++) {
+    int i = (jointRR + n) % JOINT_COUNT;
+    if (fabs(jointTarget[i] - jointSent[i]) < JOINT_RESEND_EPS_DEG) continue;
+    jointMotors[i]->Write_Angle_MultiRound(jointTarget[i], JOINT_POSTURE_SPEED);
+    jointSent[i] = jointTarget[i];
+    sent++;
+    jointRR = (i + 1) % JOINT_COUNT;
+  }
+}

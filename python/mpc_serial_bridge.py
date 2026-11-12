@@ -6,7 +6,10 @@ import datetime
 import numpy as np
 import serial
 
-from wbr_mpc import BalanceMPC, RobotParams
+from wbr_mpc import RobotParams
+from balance_bank import BalanceMPCBank, l_model_from_fk
+from posture_ctrl import PostureController
+from leg_model import DELTA_LOCK, H_LOCK
 
 try:
     import msvcrt
@@ -18,10 +21,24 @@ except ImportError:
 MPC_PORT = "COM6"
 MPC_BAUD = 2000000
 
-LEG_LENGTH_M = 0.170       # 虛擬腿長(重心高度)
 PITCH_SIGN = -1.0
 YAW_SIGN = +1.0
-V_REF = 0.0
+ROLL_SIGN = -1.0           # 左側抬高時 roll 要為正；方向反了改 -1 (見 README 的上機檢查)
+
+# ---- 姿態層 (上層 MPC) ----
+POSTURE_DIV = 2            # 每 2 拍 (20 ms) 跑一次姿態 MPC
+POSTURE_TS = 0.02
+H_STEP_M = 0.01            # w/s 每按一次改變的高度
+ROLL_STEP_DEG = 2.0        # a/f 每按一次改變的 roll
+JOINT_SEND_EPS_DEG = 0.05  # 關節目標變化小於此值就不重送
+USE_IMU_ROLL = True        # 用 IMU roll 估地面坡度 (舊韌體沒有 roll 欄位時自動停用)
+
+# ---- 速度 / 轉向指令 (鍵盤) ----
+V_STEP = 0.05              # i/k 每按一次改變的前進速度 (m/s)
+YAW_RATE_STEP = 0.2        # j/n 每按一次改變的 yaw rate (rad/s)
+V_MAX, YAW_RATE_MAX = 0.6, 1.5
+V_SLEW = 0.5               # m/s^2：速度參考斜坡，避免階躍造成大 pitch
+YAW_RATE_SLEW = 2.0        # rad/s^2
 
 MPC_TIMEOUT_S = 0.3
 PRINT_EVERY = 20
@@ -48,7 +65,6 @@ THETA_OFF_LIMIT_DEG = 3.0
 THETA_OFF_FREEZE_DEG = 6.0
 POS_LIMIT_M = 0.4
 
-YAW_RATE_REF = 0.0
 
 LOG_PATH = f"mpc_bridge_log_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv"
 LOG_FLUSH_EVERY = 20
@@ -58,13 +74,16 @@ COMMAND_KEYS = "dluzxc69"
 KEY_HELP = (
     "[bridge] 按鍵：  e 啟動輪子   d 關閉輪子   l 關節自鎖   u 關節解鎖\n"
     "                z 偏航歸零   x XY歸零     c 加速度校正(輪子須關閉)   6/9 六軸/九軸\n"
+    "         姿態： p 姿態控制開/關 (需先 l、e)   w/s 高度 +/-1cm   a/f roll +/-2°\n"
+    "                r 姿態回鎖定 (高度/roll 歸位)   t 自動過彎傾斜開/關\n"
+    "         移動： i/k 前進速度 +/-   j/n 左轉/右轉 yaw rate +/-   b 停止 (v、yaw rate 歸零)\n"
     "                h 顯示說明"
 )
 
 
 def parse_state_line(line: str):
     parts = line.strip().split(",")
-    if len(parts) not in (8, 15) or parts[0] != "S":
+    if len(parts) not in (8, 15, 17) or parts[0] != "S":
         return None
     try:
         return (int(parts[1]), *[float(x) for x in parts[2:]])
@@ -130,13 +149,19 @@ def main():
     time.sleep(1.0)
 
     params = RobotParams()
-    mpc = BalanceMPC(params, N=MPC_N, Ts=MPC_TS, l_nominal=LEG_LENGTH_M)
+    print("[bridge] 建立各腿長的平衡 MPC (含暖機) ...")
+    mpc = BalanceMPCBank(params, N=MPC_N, Ts=MPC_TS)
     wheel_radius_m = params.r
-
-    print("[bridge] 暖機中 ...")
-    warmup_t = mpc.solve(np.zeros(6), LEG_LENGTH_M, np.zeros((mpc.nx, mpc.N)))[2]
-    print(f"[bridge] 暖機完成 (耗時 {warmup_t['total_ms']:.2f}ms)")
-    mpc.set_applied_u(0.0, 0.0)
+    posture = PostureController(Ts=POSTURE_TS)
+    posture_on = False          # Teensy 回覆 A,p,1 後才開始送 J
+    posture_req = False
+    jseq = 0
+    q_sent = None
+    last_X = None
+    post_out = None
+    v_cmd = yaw_rate_cmd = 0.0          # 鍵盤指令
+    v_ref = yaw_rate_ref = 0.0          # 斜坡後實際給 MPC 的參考
+    roll_deg = None
 
     seq = 0
     last_rx_time = time.time()
@@ -150,6 +175,16 @@ def main():
     pos = 0.0
     theta_off = 0.0
     psi_target = None
+    tick = 0
+
+    def send_joints(q, force=False):
+        nonlocal jseq, q_sent
+        flat = [q["L"][0], q["L"][1], q["R"][0], q["R"][1]]
+        if not force and q_sent is not None and max(abs(a - b) for a, b in zip(flat, q_sent)) < JOINT_SEND_EPS_DEG:
+            return
+        jseq += 1
+        ser.write(("J,%d,%.3f,%.3f,%.3f,%.3f\n" % (jseq, *flat)).encode("ascii"))
+        q_sent = flat
 
     sender = CmdSender(ser)
     wheels_requested = False
@@ -166,15 +201,44 @@ def main():
             "dropped", "rebuilt", "status",
             "iL_A", "iR_A", "cmdL_A", "cmdR_A", "wL_raw_dps", "wR_raw_dps", "motor_fresh",
             "theta_off_deg",
+            "roll_deg", "posture_on", "h_m", "phi_deg", "lean_deg", "phi_ground_deg", "l_fk_m", "l_bin_m",
+            "delta_deg", "hipL_deg", "kneeL_deg", "hipR_deg", "kneeR_deg", "posture_ms", "v_ref", "yaw_rate_ref",
         ])
 
         print("[bridge] 開始運行，Ctrl+C 結束")
         try:
             while True:
                 for k in poll_keys():
-                    if k == 'e':
+                    if k == 'p':
+                        posture_req = not posture_on
+                        sender.send('p')
+                    elif k == 'r':
+                        posture.h_cmd, posture.roll_cmd = H_LOCK, 0.0
+                        print("[bridge] 姿態目標回鎖定 (高度/roll 歸位)")
+                    elif k == 'w':
+                        posture.nudge_height(+H_STEP_M); print(f"[bridge] 高度目標 {posture.h_cmd*1000:.0f} mm")
+                    elif k == 's':
+                        posture.nudge_height(-H_STEP_M); print(f"[bridge] 高度目標 {posture.h_cmd*1000:.0f} mm")
+                    elif k == 'a':
+                        posture.nudge_roll(math.radians(+ROLL_STEP_DEG)); print(f"[bridge] roll 目標 {math.degrees(posture.roll_cmd):+.0f}°")
+                    elif k == 'f':
+                        posture.nudge_roll(math.radians(-ROLL_STEP_DEG)); print(f"[bridge] roll 目標 {math.degrees(posture.roll_cmd):+.0f}°")
+                    elif k == 't':
+                        posture.auto_lean = not posture.auto_lean
+                        print(f"[bridge] 自動過彎傾斜 {'開' if posture.auto_lean else '關'}")
+                    elif k in ('i', 'k'):
+                        v_cmd = max(-V_MAX, min(V_MAX, v_cmd + (V_STEP if k == 'i' else -V_STEP)))
+                        print(f"[bridge] 速度指令 {v_cmd:+.2f} m/s")
+                    elif k in ('j', 'n'):
+                        yaw_rate_cmd = max(-YAW_RATE_MAX, min(YAW_RATE_MAX, yaw_rate_cmd + (YAW_RATE_STEP if k == 'j' else -YAW_RATE_STEP)))
+                        print(f"[bridge] yaw rate 指令 {yaw_rate_cmd:+.2f} rad/s")
+                    elif k == 'b':
+                        v_cmd = yaw_rate_cmd = 0.0
+                        print("[bridge] 停止：速度 / yaw rate 指令歸零")
+                    elif k == 'e':
                         mpc.set_applied_u(0.0, 0.0)
                         pos = 0.0
+                        v_cmd = yaw_rate_cmd = v_ref = yaw_rate_ref = 0.0
                         theta_off = 0.0
                         psi_target = None
                         omega_filt_prev = 0.0
@@ -186,6 +250,10 @@ def main():
                     elif k in COMMAND_KEYS:
                         if k in ('d', 'u'):
                             wheels_requested = False
+                        if k in ('l', 'u'):              # 重新自鎖 / 解鎖：Teensy 端姿態模式會關閉
+                            posture_on = False
+                            posture.reset()
+                            q_sent = None
                         sender.send(k)
                     elif k == 'h':
                         print(KEY_HELP)
@@ -208,6 +276,14 @@ def main():
                         elif a_cmd == 'T':
                             print("[bridge] !!! Teensy 判定 PC 逾時，輪子已關閉 !!!")
                             wheels_requested = False
+                        elif a_cmd == 'p':
+                            if a_res == 1:
+                                posture_on = posture_req
+                                if posture_on:
+                                    send_joints(posture.q_cmd, force=True)
+                                print(f"[bridge] <- 姿態控制 {'開啟' if posture_on else '關閉 (關節停在目前目標)'}")
+                            else:
+                                print("[bridge] <- 姿態控制被拒絕 (關節需先自鎖 l)")
                         else:
                             print(f"[bridge] <- Teensy 回覆 '{a_cmd}': "
                                   f"{'已執行' if a_res == 1 else '被拒絕 (看 Teensy Serial 訊息)'}")
@@ -231,6 +307,10 @@ def main():
                 warned_timeout = False
                 last_rx_time = time.time()
                 t_ms, pitch_deg, pitch_rate_dps, vL_dps, vR_dps, yaw_deg, yaw_rate_dps, *motor_x = parsed
+                roll_deg = None
+                if len(motor_x) == 9:                      # 新韌體：馬達遙測 7 欄 + roll + roll rate
+                    roll_deg = motor_x[7] * ROLL_SIGN
+                    motor_x = motor_x[:7]
                 wheel_speed_dps = 0.5 * (vL_dps + vR_dps)
 
                 theta = np.radians(pitch_deg) * PITCH_SIGN
@@ -241,7 +321,8 @@ def main():
                 omega_filt_prev = omega
 
                 if TRACK_POSITION:
-                    pos += v * MPC_TS
+                    # 位置誤差 = 實際位移 - 參考位移 (移動時位置參考跟著 v_ref 走)
+                    pos += (v - v_ref) * MPC_TS
                     pos = max(-POS_LIMIT_M, min(POS_LIMIT_M, pos))
                 else:
                     pos = 0.0
@@ -253,18 +334,36 @@ def main():
 
                 if psi_target is None:
                     psi_target = psi
-                psi_target = wrap_pi(psi_target + YAW_RATE_REF * MPC_TS)
+                # 速度 / yaw rate 參考：斜坡逼近鍵盤指令
+                v_ref += max(-V_SLEW * MPC_TS, min(V_SLEW * MPC_TS, v_cmd - v_ref))
+                yaw_rate_ref += max(-YAW_RATE_SLEW * MPC_TS, min(YAW_RATE_SLEW * MPC_TS, yaw_rate_cmd - yaw_rate_ref))
+                psi_target = wrap_pi(psi_target + yaw_rate_ref * MPC_TS)
                 psi_err = wrap_pi(psi - psi_target)
 
                 # [OPT] 平衡點補償：輪速持續為正 -> 真正的平衡點比目前假設更「前」，慢慢移動 theta 零點
                 if THETA_OFF_KI > 0.0 and abs(math.degrees(theta)) < THETA_OFF_FREEZE_DEG:
                     lim = math.radians(THETA_OFF_LIMIT_DEG)
-                    theta_off = max(-lim, min(lim, theta_off - THETA_OFF_KI * v * MPC_TS))
+                    theta_off = max(-lim, min(lim, theta_off - THETA_OFF_KI * (v - v_ref) * MPC_TS))
 
-                x0 = np.array([pos, v, theta - theta_off, omega, psi_err, psi_dot])
+                # ---- 上層：姿態 MPC (每 POSTURE_DIV 拍) ----
+                tick += 1
+                if tick % POSTURE_DIV == 0:
+                    if posture_on:
+                        post_out = posture.update(
+                            theta, roll_meas_rad=(math.radians(roll_deg) if (USE_IMU_ROLL and roll_deg is not None) else None),
+                            bal_X=last_X, bal_Ts=MPC_TS, v_now=v, psid_now=psi_dot,
+                            v_ref=v_ref, psid_ref=yaw_rate_ref)
+                        send_joints(posture.q_cmd)
+                        if post_out["clipped"]:
+                            print("[bridge] 警告：IK 夾到可達範圍邊界")
+                l_model = l_model_from_fk(posture.l_fk)
+                # 姿態改變造成的重心偏角變化 -> 擺桿角 (IK 會盡量維持 delta = delta_lock，此項通常很小)
+                theta_pend = theta + (posture.delta - DELTA_LOCK)
+
+                x0 = np.array([pos, v, theta_pend - theta_off, omega, psi_err, psi_dot])
                 X_ref_traj = np.zeros((mpc.nx, mpc.N))
-                X_ref_traj[1, :] = V_REF
-                X_ref_traj[5, :] = YAW_RATE_REF
+                X_ref_traj[1, :] = v_ref
+                X_ref_traj[5, :] = yaw_rate_ref
 
                 backlog_s = 0.0
                 if dropped > 0 and t_teensy_prev is not None:
@@ -273,7 +372,9 @@ def main():
 
                 delay_s = min(DELAY_CAP_S, last_solve_s + FIXED_LINK_DELAY_S + backlog_s)
 
-                u0, _debug, timing = mpc.solve(x0, LEG_LENGTH_M, X_ref_traj, delay_s=delay_s)
+                u0, _debug, timing = mpc.solve(x0, l_model, X_ref_traj, delay_s=delay_s)
+                if _debug is not None:
+                    last_X = _debug[0]
                 u_l, u_r = float(u0[0]), float(u0[1])
                 last_solve_s = 0.7 * last_solve_s + 0.3 * timing["total_ms"] * 1e-3
 
@@ -310,6 +411,14 @@ def main():
                        f"{motor_x[3]:.3f}", f"{motor_x[4]:.3f}", f"{motor_x[5]:.3f}",
                        int(motor_x[6])] if len(motor_x) == 7 else [""] * 7),
                     f"{math.degrees(theta_off):.3f}",
+                    "" if roll_deg is None else f"{roll_deg:.3f}",
+                    int(posture_on),
+                    f"{posture.z[0]:.4f}", f"{math.degrees(posture.z[2]):.3f}",
+                    f"{math.degrees(posture.lean):.3f}", f"{math.degrees(posture.phi_ground):.3f}",
+                    f"{posture.l_fk:.4f}", f"{timing['l_bin']:.3f}", f"{math.degrees(posture.delta):.3f}",
+                    *[f"{a:.3f}" for a in (*posture.q_cmd["L"], *posture.q_cmd["R"])],
+                    f"{post_out['mpc_ms']:.3f}" if post_out else "",
+                    f"{v_ref:.3f}", f"{yaw_rate_ref:.3f}",
                 ])
                 if seq % LOG_FLUSH_EVERY == 0:
                     f.flush()
@@ -319,10 +428,14 @@ def main():
                     print(f"[{seq}] pitch={pitch_deg:+.2f}deg  v={v:+.3f}m/s  "
                           f"uL={u_l:+.3f} uR={u_r:+.3f}Nm  yawerr={math.degrees(psi_err):+.1f}deg  delay={delay_s*1000:.0f}ms  "
                           f"solve={timing['total_ms']:.2f}ms{note}")
+                    if posture_on:
+                        print(f"      姿態 h={posture.z[0]*1000:.0f}mm roll={math.degrees(posture.z[2]):+.1f}° "
+                              f"傾斜={math.degrees(posture.lean):+.1f}° 坡度={math.degrees(posture.phi_ground):+.1f}° "
+                              f"l={posture.l_fk*1000:.0f}mm (模型格點 {timing['l_bin']:.2f}){' [凍結]' if posture.held else ''}")
 
                 if timing["rebuilt"]:
                     print(f"[bridge] !!! 第{seq}次求解觸發重新建模"
-                          f"(rebuild_count={mpc.rebuild_count})，腿長固定時不該發生 !!!")
+                          f"(rebuild_count={mpc.rebuild_count})，格點切換時不該發生 !!!")
 
                 if timing["total_ms"] > 8:
                     print(f"[bridge] 警告：求解耗時 {timing['total_ms']:.1f}ms，"

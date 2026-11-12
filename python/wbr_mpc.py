@@ -20,7 +20,7 @@ OSQP_MAX_ITER = 1500
 class RobotParams:
     m_w: float = 3.165
     I_w: float = 0.0256
-    m_b: float = 7.6
+    m_b: float = 6.4
     I_b: float = 0.308
     r: float = 0.108
     g: float = 9.81

@@ -12,7 +12,7 @@ void MPCLink::begin(unsigned long baud) {
 void MPCLink::sendState(double pitch_deg, double pitchRate_dps,
                         double vL_dps, double vR_dps,
                         double yaw_deg, double yawRate_dps, uint32_t timestamp_ms,
-                        const MotorTelemetry* motor) {
+                        const MotorTelemetry* motor, const double* roll2) {
   SerialUSB1.print('S'); SerialUSB1.print(',');
   SerialUSB1.print(timestamp_ms); SerialUSB1.print(',');
   SerialUSB1.print(pitch_deg, 4);     SerialUSB1.print(',');
@@ -31,7 +31,13 @@ void MPCLink::sendState(double pitch_deg, double pitchRate_dps,
   SerialUSB1.print(motor->cmdR_A, 3);    SerialUSB1.print(',');
   SerialUSB1.print(motor->wL_dps, 3);    SerialUSB1.print(',');
   SerialUSB1.print(motor->wR_dps, 3);    SerialUSB1.print(',');
-  SerialUSB1.println((int)motor->fresh);
+  if (roll2 == nullptr) {
+    SerialUSB1.println((int)motor->fresh);
+    return;
+  }
+  SerialUSB1.print((int)motor->fresh);   SerialUSB1.print(',');
+  SerialUSB1.print(roll2[0], 4);         SerialUSB1.print(',');
+  SerialUSB1.println(roll2[1], 4);
 }
 
 bool MPCLink::poll() {
@@ -56,6 +62,22 @@ bool MPCLink::poll() {
             _lastRxMillis   = millis();
             gotNew = true;
           }
+        }
+      }
+      // 期望格式: J,<seq>,<hipL>,<kneeL>,<hipR>,<kneeR>  (deg)
+      else if (_rxLen > 2 && _rxBuf[0] == 'J' && _rxBuf[1] == ',') {
+        char* tok = strtok(_rxBuf + 2, ",");      // seq
+        double q[4];
+        int n = 0;
+        while (tok != nullptr && n < 4) {
+          tok = strtok(nullptr, ",");
+          if (tok == nullptr) break;
+          q[n++] = atof(tok);
+        }
+        if (n == 4) {
+          for (int i = 0; i < 4; i++) _jointTarget[i] = q[i];
+          _jointNew = true;
+          _lastJointMillis = millis();
         }
       }
       // 期望格式: C,<seq>,<cmd>   (操作指令：e/d/l/u/z/x/c/6/9)
